@@ -97,7 +97,7 @@ def load_properties(storage_path_list):
         properties[f"{disk_name}_disk_usage"] = {
             "unit_of_measurement": "%",
             "icon": "mdi:harddisk",
-            "call": lambda: psutil.disk_usage(path).percent,
+            "call": lambda path=path: psutil.disk_usage(path).percent,
         }
 
     if hasattr(psutil, "sensors_temperatures"):
@@ -105,7 +105,9 @@ def load_properties(storage_path_list):
             properties[temp_sensor] = {
                 "unit_of_measurement": "°C",
                 "device_class": "temperature",
-                "call": lambda: psutil.sensors_temperatures()[temp_sensor][0].current,
+                "call": lambda temp_sensor=temp_sensor: (
+                    psutil.sensors_temperatures()[temp_sensor][0].current
+                ),
             }
 
     return properties

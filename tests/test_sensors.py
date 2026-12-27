@@ -61,11 +61,6 @@ def test_load_properties_reads_host_metrics(monkeypatch):
         pytest.param(
             ["/", "/mnt/data"],
             {"root_disk_usage": 10, "mnt-data_disk_usage": 75},
-            marks=pytest.mark.xfail(
-                reason="Disk callbacks all read the last configured path",
-                raises=AssertionError,
-                strict=True,
-            ),
             id="multiple-disks",
         ),
     ],
@@ -89,15 +84,7 @@ def test_disk_usage_reads_the_configured_path(monkeypatch, paths, expected):
     "temperatures",
     [
         pytest.param({"coretemp": 42.5}, id="one-sensor"),
-        pytest.param(
-            {"coretemp": 42.5, "nvme": 55.0},
-            marks=pytest.mark.xfail(
-                reason="Temperature callbacks all read the last sensor",
-                raises=AssertionError,
-                strict=True,
-            ),
-            id="multiple-sensors",
-        ),
+        pytest.param({"coretemp": 42.5, "nvme": 55.0}, id="multiple-sensors"),
     ],
 )
 def test_temperature_reads_the_named_sensor(monkeypatch, temperatures):
