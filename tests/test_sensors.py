@@ -202,9 +202,9 @@ def test_battery_publishes_current_percentage_when_available(
     )
     monkeypatch.setattr(daemon, "psutil", SimpleNamespace(sensors_battery=read_battery))
     properties = {"battery_percent": daemon.load_properties([])["battery_percent"]}
-    config = json.loads(
-        daemon.gen_ha_config("battery_percent", properties, "hosts/test")
-    )
+    config = json.loads(daemon.gen_ha_config(properties, "hosts/test"))["components"][
+        "battery_percent"
+    ]
     assert config["device_class"] == "battery"
     assert config["state_class"] == "measurement"
     assert config["unit_of_measurement"] == "%"

@@ -47,10 +47,30 @@ ps2mqtt has several command line options you should use when customizing ps2mqtt
   --mqtt-base-topic MQTT_BASE_TOPIC           MQTT base topic
   --ha-discover-prefix HA_DISCOVER_PREFIX     HA discover mqtt prefix
   --ha-status-topic HA_STATUS_TOPIC           HA status mqtt topic
+  --ha-discovery-migration {prepare,cleanup}  One-time Home Assistant discovery migration phase
   --storage-paths STORAGE_PATHS               Path(s) for storage usage monitoring (comma separated values)
   ```
   
 You can also store all the options in a file, just run all your options plus the `--config /etc/ps2mqtt.yaml` to store all your parameters in a config file. Next time you run, just use `--config /etc/ps2mqtt.yaml`.
+
+### Upgrading Home Assistant discovery
+
+ps2mqtt now publishes one MQTT discovery message per host. If Home Assistant already
+discovered this host with an earlier release, migrate it with Home Assistant online
+and use the same hostname, MQTT configuration, and monitored paths throughout:
+
+1. Stop the old ps2mqtt process and start the updated one with your normal options
+   and `--ha-discovery-migration prepare`. This asks Home Assistant to unload the
+   old individual configs while preserving the entity registry entries, then
+   publishes the device config.
+2. Check Home Assistant's logs for a successful migration and confirm that the
+   device's existing entities are receiving updates.
+3. Restart ps2mqtt with `--ha-discovery-migration cleanup` to clear the old retained
+   configs for the migrated sensors. Remove the flag for normal operation.
+
+The migration flag applies to the current process only and is never written to the
+configuration file. New installs can start without the flag.
+See the [Home Assistant MQTT migration documentation](https://www.home-assistant.io/integrations/mqtt/#migration-from-single-component-to-device-discovery).
 
 ## Tests
 

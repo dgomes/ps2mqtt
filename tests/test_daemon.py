@@ -6,6 +6,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import Literal
 from unittest.mock import Mock, call
 
 import paho.mqtt.client as mqtt
@@ -35,32 +36,47 @@ def test_home_assistant_config_includes_topics_device_and_sensor_metadata(
         }
     }
 
-    config = json.loads(daemon.gen_ha_config("coretemp", properties, "hosts/test"))
+    config = json.loads(daemon.gen_ha_config(properties, "hosts/test"))
 
     assert config == {
-        "name": "coretemp",
-        "unique_id": "test-host-coretemp",
-        "state_topic": "hosts/test/coretemp",
-        "availability_topic": "hosts/test/status",
-        "payload_available": "online",
-        "payload_not_available": "offline",
         "device": {
-            "identifiers": "Test Host_ps2mqtt",
+            "identifiers": ["Test Host_ps2mqtt"],
             "name": "Test Host",
             "sw_version": "Test Platform",
             "model": "Test OS",
-            "manufacturer": f"ps2mqtt {__version__}",
+            "manufacturer": "ps2mqtt",
         },
-        "device_class": "temperature",
-        "icon": "mdi:thermometer",
-        "state_class": "measurement",
-        "unit_of_measurement": "°C",
+        "origin": {
+            "name": "ps2mqtt",
+            "sw_version": __version__,
+            "support_url": "https://github.com/dgomes/ps2mqtt/issues",
+        },
+        "availability": [
+            {
+                "topic": "hosts/test/status",
+                "payload_available": "online",
+                "payload_not_available": "offline",
+            }
+        ],
+        "components": {
+            "coretemp": {
+                "platform": "sensor",
+                "name": "coretemp",
+                "unique_id": "test-host-coretemp",
+                "state_topic": "hosts/test/coretemp",
+                "device_class": "temperature",
+                "icon": "mdi:thermometer",
+                "state_class": "measurement",
+                "unit_of_measurement": "°C",
+            },
+        },
     }
 
 
 def test_publish_home_assistant_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(platform, "node", lambda: "Test Host")
     client = Mock()
+    client.publish.return_value.rc = mqtt.MQTT_ERR_SUCCESS
     properties: dict[str, daemon.SensorMetadata] = {
         "cpu_percent": {"unit_of_measurement": "%"},
         "uptime": {},
@@ -73,14 +89,58 @@ def test_publish_home_assistant_discovery(monkeypatch: pytest.MonkeyPatch) -> No
 
     daemon.publish_ha_discovery(client, properties, config)
 
-    cpu, uptime = client.publish.call_args_list
-    assert cpu.args[0] == "discovery/sensor/ps2mqtt_test-host/cpu_percent/config"
-    assert uptime.args[0] == "discovery/sensor/ps2mqtt_test-host/uptime/config"
-    assert cpu.kwargs == uptime.kwargs == {"retain": True}
-    assert json.loads(cpu.args[1])["unit_of_measurement"] == "%"
-    uptime_config = json.loads(uptime.args[1])
+    (discovery,) = client.publish.call_args_list
+    assert discovery.args[0] == "discovery/device/ps2mqtt_test-host/config"
+    assert discovery.kwargs == {"qos": 1, "retain": True}
+    components = json.loads(discovery.args[1])["components"]
+    assert components["cpu_percent"]["unit_of_measurement"] == "%"
+    uptime_config = components["uptime"]
     assert "unit_of_measurement" not in uptime_config
     assert "state_class" not in uptime_config
+
+
+@pytest.mark.parametrize("phase", ["prepare", "cleanup"])
+def test_discovery_migration_orders_legacy_and_device_messages(
+    monkeypatch: pytest.MonkeyPatch, phase: Literal["prepare", "cleanup"]
+) -> None:
+    monkeypatch.setattr(platform, "node", lambda: "Test Host")
+    client = Mock()
+    client.publish.return_value.rc = mqtt.MQTT_ERR_SUCCESS
+    config: daemon.DiscoveryConfig = {
+        "mqtt_base_topic": "hosts/test",
+        "ha_discover_prefix": "discovery",
+        "ha_status_topic": "homeassistant/status",
+        "ha_discovery_migration": phase,
+    }
+    properties: dict[str, daemon.SensorMetadata] = {"cpu_percent": {}, "uptime": {}}
+    legacy_prefix = "discovery/sensor/ps2mqtt_test-host"
+
+    daemon.publish_ha_discovery(client, properties, config)
+
+    device = call(
+        "discovery/device/ps2mqtt_test-host/config",
+        daemon.gen_ha_config(properties, "hosts/test"),
+        qos=1,
+        retain=True,
+    )
+    if phase == "prepare":
+        assert client.publish.call_args_list == [
+            call(
+                f"{legacy_prefix}/cpu_percent/config",
+                '{"migrate_discovery": true}',
+                qos=1,
+            ),
+            call(
+                f"{legacy_prefix}/uptime/config", '{"migrate_discovery": true}', qos=1
+            ),
+            device,
+        ]
+    else:
+        assert client.publish.call_args_list == [
+            device,
+            call(f"{legacy_prefix}/cpu_percent/config", None, qos=1, retain=True),
+            call(f"{legacy_prefix}/uptime/config", None, qos=1, retain=True),
+        ]
 
 
 def test_mqtt_callbacks_publish_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,7 +331,8 @@ def test_main_starts_daemon_with_effective_configuration(
             "15",
             "--mqtt-base-topic",
             "hosts/test",
-        ],
+        ]
+        + (["--ha-discovery-migration", "prepare"] if config_exists else []),
     )
     properties = {"cpu_percent": {"call": lambda: 21.5}}
     load_properties = Mock(return_value=properties)
@@ -303,9 +364,12 @@ def test_main_starts_daemon_with_effective_configuration(
     if config_exists:
         expected_config.update(mqtt_username="sensor", mqtt_password="secret")
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == expected_config
+    runtime_config = expected_config.copy()
+    if config_exists:
+        runtime_config["ha_discovery_migration"] = "prepare"
     load_properties.assert_called_once_with([str(tmp_path)])
     (userdata,) = client.user_data_set.call_args.args
-    assert userdata[:2] == (properties, expected_config)
+    assert userdata[:2] == (properties, runtime_config)
     assert callable(userdata[2])
     mqtt_factory.assert_called_once_with(
         callback_api_version=CallbackAPIVersion.VERSION2,

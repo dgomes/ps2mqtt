@@ -35,7 +35,8 @@ MQTT_PS2MQTT_STATUS = "{}/status"
 MQTT_STATE_TOPIC = "{}/{}"
 MQTT_AVAILABLE = "online"
 MQTT_NOT_AVAILABLE = "offline"
-HA_DISCOVERY_PREFIX = "{}/sensor/ps2mqtt_{}/{}/config"
+HA_DEVICE_DISCOVERY = "{}/device/{}/config"
+HA_LEGACY_DISCOVERY = "{}/sensor/{}/{}/config"
 DISCOVERY_STATE_DELAY = 1
 
 OPTIONAL_ATTR: tuple[
@@ -82,6 +83,7 @@ class DiscoveryConfig(TypedDict):
     mqtt_base_topic: str
     ha_discover_prefix: str
     ha_status_topic: str
+    ha_discovery_migration: NotRequired[Literal["prepare", "cleanup"]]
 
 
 class DaemonConfig(DiscoveryConfig):
@@ -227,30 +229,46 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
     return properties
 
 
-def gen_ha_config(
-    sensor: str, properties: Mapping[str, SensorMetadata], base_topic: str
-) -> str:
-    """Generate Home Assistant Configuration."""
-    json_config: dict[str, str | dict[str, str]] = {
-        "name": sensor,
-        "unique_id": slugify(f"{platform.node()} {sensor}"),
-        "state_topic": MQTT_STATE_TOPIC.format(base_topic, sensor),
-        "availability_topic": MQTT_PS2MQTT_STATUS.format(base_topic),
-        "payload_available": MQTT_AVAILABLE,
-        "payload_not_available": MQTT_NOT_AVAILABLE,
-        "device": {
-            "identifiers": f"{platform.node()}_ps2mqtt",
-            "name": f"{platform.node()}",
-            "sw_version": platform.platform(),
-            "model": platform.system(),
-            "manufacturer": f"ps2mqtt {__version__}",
-        },
-    }
-    for attr in OPTIONAL_ATTR:
-        if attr in properties[sensor]:
-            json_config[attr] = properties[sensor][attr]
+def gen_ha_config(properties: Mapping[str, SensorMetadata], base_topic: str) -> str:
+    """Generate one Home Assistant discovery payload for the host."""
+    hostname = platform.node()
+    components: dict[str, dict[str, str]] = {}
+    for sensor, metadata in properties.items():
+        component = {
+            "platform": "sensor",
+            "name": sensor,
+            "unique_id": slugify(f"{hostname} {sensor}"),
+            "state_topic": MQTT_STATE_TOPIC.format(base_topic, sensor),
+        }
+        for attr in OPTIONAL_ATTR:
+            if attr in metadata:
+                component[attr] = metadata[attr]
+        components[sensor] = component
 
-    return json.dumps(json_config)
+    return json.dumps(
+        {
+            "device": {
+                "identifiers": [f"{hostname}_ps2mqtt"],
+                "name": hostname,
+                "sw_version": platform.platform(),
+                "model": platform.system(),
+                "manufacturer": "ps2mqtt",
+            },
+            "origin": {
+                "name": "ps2mqtt",
+                "sw_version": __version__,
+                "support_url": "https://github.com/dgomes/ps2mqtt/issues",
+            },
+            "availability": [
+                {
+                    "topic": MQTT_PS2MQTT_STATUS.format(base_topic),
+                    "payload_available": MQTT_AVAILABLE,
+                    "payload_not_available": MQTT_NOT_AVAILABLE,
+                }
+            ],
+            "components": components,
+        }
+    )
 
 
 def publish_readings(
@@ -334,17 +352,33 @@ def publish_ha_discovery(
     properties: Mapping[str, SensorMetadata],
     config: DiscoveryConfig,
 ) -> None:
-    """Publish HA discovery information."""
+    """Publish device discovery and run an explicitly requested migration phase."""
+    prefix = config["ha_discover_prefix"]
+    node_id = f"ps2mqtt_{slugify(platform.node())}"
+    migration = config.get("ha_discovery_migration")
+    legacy_topics = (
+        HA_LEGACY_DISCOVERY.format(prefix, node_id, sensor) for sensor in properties
+    )
+    if migration == "prepare":
+        for topic in legacy_topics:
+            result = client.publish(topic, '{"migrate_discovery": true}', qos=1)
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.warning("Could not publish discovery migration to %s", topic)
+                return
 
-    for p in properties:
-        logger.debug("HA Discovery configuration for %s", p)
-        client.publish(
-            HA_DISCOVERY_PREFIX.format(
-                config["ha_discover_prefix"], slugify(platform.node()), p
-            ),
-            gen_ha_config(p, properties, config["mqtt_base_topic"]),
-            retain=True,
-        )
+    topic = HA_DEVICE_DISCOVERY.format(prefix, node_id)
+    result = client.publish(
+        topic, gen_ha_config(properties, config["mqtt_base_topic"]), qos=1, retain=True
+    )
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        logger.warning("Could not publish device discovery to %s", topic)
+        return
+
+    if migration == "cleanup":
+        for topic in legacy_topics:
+            result = client.publish(topic, None, qos=1, retain=True)
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.warning("Could not clear legacy discovery topic %s", topic)
 
 
 def on_message(
@@ -460,6 +494,11 @@ def main() -> None:
         default=os.environ.get("HA_STATUS_TOPIC", "homeassistant/status"),
     )
     parser.add_argument(
+        "--ha-discovery-migration",
+        choices=("prepare", "cleanup"),
+        help="one-time MQTT discovery migration phase for existing Home Assistant entities",
+    )
+    parser.add_argument(
         "--storage-paths",
         help="Path(s) for storage usage monitoring (comma separated values)",
         default=os.environ.get("STORAGE_PATHS", "/"),
@@ -522,6 +561,8 @@ def main() -> None:
                 logger.info("Saving configuration in %s", args.config)
 
     config = cast(DaemonConfig, options)
+    if args.ha_discovery_migration:
+        config["ha_discovery_migration"] = args.ha_discovery_migration
     properties = load_properties(config["storage_paths"].split(","))
     scheduler = sched.scheduler(time.monotonic)
     status_topic = MQTT_PS2MQTT_STATUS.format(config["mqtt_base_topic"])
