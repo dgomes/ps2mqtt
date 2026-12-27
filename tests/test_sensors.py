@@ -98,3 +98,37 @@ def test_temperature_reads_the_named_sensor(monkeypatch, temperatures):
     properties = daemon.load_properties([])
 
     assert {name: properties[name]["call"]() for name in sensors} == temperatures
+
+
+def test_fan_speed_reads_current_rpm_for_each_fan(monkeypatch):
+    sensors = {
+        "nct6798": [
+            SimpleNamespace(label="", current=1200),
+            SimpleNamespace(label="", current=900),
+        ],
+        "amdgpu": [SimpleNamespace(label="GPU", current=600)],
+    }
+    temperatures = {"amdgpu": [SimpleNamespace(current=55.0)]}
+    monkeypatch.setattr(
+        daemon,
+        "psutil",
+        SimpleNamespace(
+            sensors_fans=lambda: sensors,
+            sensors_temperatures=lambda: temperatures,
+        ),
+    )
+
+    properties = daemon.load_properties([])
+    sensors["nct6798"][0] = SimpleNamespace(label="", current=1350)
+    sensors["amdgpu"][0] = SimpleNamespace(label="GPU", current=0)
+
+    fan_properties = {
+        name: prop for name, prop in properties.items() if name.startswith("fan_")
+    }
+    assert {name: prop["call"]() for name, prop in fan_properties.items()} == {
+        "fan_nct6798_1": 1350,
+        "fan_nct6798_2": 900,
+        "fan_amdgpu_1": 0,
+    }
+    assert all(prop["unit_of_measurement"] == "rpm" for prop in fan_properties.values())
+    assert properties["amdgpu"]["call"]() == 55.0

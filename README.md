@@ -3,6 +3,8 @@
 # ps2mqtt
 Python daemon that gets information from [psutil](https://github.com/giampaolo/psutil) to an mqtt broker for integration with [Home Assistant](https://www.home-assistant.io).
 
+When psutil exposes fan speeds, ps2mqtt publishes each fan's speed in RPM and advertises it through Home Assistant MQTT discovery.
+
 ## Install
 
 You can install ps2mqtt from pypi:

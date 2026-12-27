@@ -110,6 +110,17 @@ def load_properties(storage_path_list):
                 ),
             }
 
+    if hasattr(psutil, "sensors_fans"):
+        for fan_group, fans in psutil.sensors_fans().items():
+            for index in range(len(fans)):
+                properties[f"fan_{fan_group}_{index + 1}"] = {
+                    "unit_of_measurement": "rpm",
+                    "icon": "mdi:fan",
+                    "call": lambda fan_group=fan_group, index=index: (
+                        psutil.sensors_fans()[fan_group][index].current
+                    ),
+                }
+
     return properties
 
 
