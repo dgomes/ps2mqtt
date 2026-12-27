@@ -116,8 +116,50 @@ def _read_hardware_sensor[T](
     return read_sensors()[group][index].current
 
 
+def _network_reader() -> Callable[[], tuple[int, int] | None]:
+    """Track host totals even when an interface disappears between polls."""
+    previous: dict[str, tuple[int, int]] | None = None
+    sent = received = 0
+
+    def read() -> tuple[int, int] | None:
+        nonlocal previous, sent, received
+        counters = psutil.net_io_counters(pernic=True, nowrap=False)
+        if not counters:
+            return None
+        current = {
+            interface: (counter.bytes_sent, counter.bytes_recv)
+            for interface, counter in counters.items()
+        }
+        for interface, (new_sent, new_received) in current.items():
+            old_sent, old_received = (
+                (0, 0)
+                if previous is None
+                else previous.get(interface, (new_sent, new_received))
+            )
+            sent += new_sent - old_sent if new_sent >= old_sent else new_sent
+            received += (
+                new_received - old_received
+                if new_received >= old_received
+                else new_received
+            )
+        previous = current
+        return sent, received
+
+    return read
+
+
 def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
     """Define which properties to publish."""
+    read_network = _network_reader()
+
+    def network_total(index: int) -> int | None:
+        network = read_network()
+        return None if network is None else network[index] // 1_000_000
+
+    def network_rate(key: str, index: int) -> float | None:
+        network = read_network()
+        return None if network is None else rate(key, network[index] / 1_000)
+
     properties: dict[str, Sensor] = {
         "cpu_percent": {
             "unit_of_measurement": "%",
@@ -139,27 +181,31 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
         },
         "bytes_sent": {
             "unit_of_measurement": "MB",
+            "device_class": "data_size",
+            "state_class": "total_increasing",
             "icon": "mdi:upload-network",
-            "call": lambda: int(psutil.net_io_counters().bytes_sent / 1000000),
+            "call": partial(network_total, 0),
         },
         "bytes_recv": {
             "unit_of_measurement": "MB",
+            "device_class": "data_size",
+            "state_class": "total_increasing",
             "icon": "mdi:download-network",
-            "call": lambda: int(psutil.net_io_counters().bytes_recv / 1000000),
+            "call": partial(network_total, 1),
         },
         "upload": {
             "unit_of_measurement": "kB/s",
+            "device_class": "data_rate",
             "state_class": "measurement",
             "icon": "mdi:upload-network",
-            "call": lambda: rate("upload", psutil.net_io_counters().bytes_sent / 1000),
+            "call": partial(network_rate, "upload", 0),
         },
         "download": {
             "unit_of_measurement": "kB/s",
+            "device_class": "data_rate",
             "state_class": "measurement",
             "icon": "mdi:download-network",
-            "call": lambda: rate(
-                "download", psutil.net_io_counters().bytes_recv / 1000
-            ),
+            "call": partial(network_rate, "download", 1),
         },
     }
 
@@ -179,6 +225,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
         }
         properties[f"{disk_name}_disk_free"] = {
             "unit_of_measurement": "GiB",
+            "device_class": "data_size",
             "state_class": "measurement",
             "icon": "mdi:harddisk",
             "call": partial(disk_free, path),

@@ -7,6 +7,12 @@ When psutil exposes fan speeds, ps2mqtt publishes each fan's speed in RPM and ad
 
 For each configured storage path, ps2mqtt publishes used space as a percentage (`<path>_disk_usage`) and free space in GiB (`<path>_disk_free`). The root path `/` uses `root` in both topics.
 
+Network totals are published in MB and upload and download rates in kB/s.
+ps2mqtt starts with the host's current interface counters and accumulates
+traffic while it runs, so removing an interface does not lower a reported
+total. Restarting ps2mqtt starts a new reading from the interfaces present
+at startup.
+
 When psutil reports a battery at startup, ps2mqtt advertises `battery_percent` through Home Assistant MQTT discovery and publishes its percentage on polls with a reading.
 
 ## Install

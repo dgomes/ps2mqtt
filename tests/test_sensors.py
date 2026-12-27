@@ -29,7 +29,9 @@ def test_load_properties_reads_host_metrics(monkeypatch: pytest.MonkeyPatch) -> 
         virtual_memory=Mock(return_value=SimpleNamespace(percent=46.5)),
         boot_time=Mock(return_value=boot_time.timestamp()),
         net_io_counters=Mock(
-            return_value=SimpleNamespace(bytes_sent=2_500_000, bytes_recv=7_800_000)
+            return_value={
+                "en0": SimpleNamespace(bytes_sent=2_500_000, bytes_recv=7_800_000)
+            }
         ),
     )
     rate = Mock(side_effect=[2.5, 5.5])
@@ -56,6 +58,10 @@ def test_load_properties_reads_host_metrics(monkeypatch: pytest.MonkeyPatch) -> 
     assert properties["bytes_recv"]["unit_of_measurement"] == "MB"
     assert properties["upload"]["unit_of_measurement"] == "kB/s"
     assert properties["download"]["unit_of_measurement"] == "kB/s"
+    assert properties["bytes_sent"]["device_class"] == "data_size"
+    assert properties["bytes_recv"]["device_class"] == "data_size"
+    assert properties["upload"]["device_class"] == "data_rate"
+    assert properties["download"]["device_class"] == "data_rate"
     assert {
         name: prop["state_class"]
         for name, prop in properties.items()
@@ -63,9 +69,39 @@ def test_load_properties_reads_host_metrics(monkeypatch: pytest.MonkeyPatch) -> 
     } == {
         "cpu_percent": "measurement",
         "virtual_memory": "measurement",
+        "bytes_sent": "total_increasing",
+        "bytes_recv": "total_increasing",
         "upload": "measurement",
         "download": "measurement",
     }
+
+
+def test_network_totals_survive_interface_removal_and_counter_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def counters(sent: int, received: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            bytes_sent=sent * 1_000_000, bytes_recv=received * 1_000_000
+        )
+
+    snapshot = {"en0": counters(2, 4), "tun0": counters(10, 15)}
+    read = Mock(side_effect=lambda **_: snapshot)
+    monkeypatch.setattr(daemon, "psutil", SimpleNamespace(net_io_counters=read))
+    properties = daemon.load_properties([])
+
+    def totals() -> tuple[int | float | str | None, int | float | str | None]:
+        return properties["bytes_sent"]["call"](), properties["bytes_recv"]["call"]()
+
+    assert totals() == (12, 19)
+    snapshot.clear()
+    assert totals() == (None, None)
+    snapshot.update(en0=counters(3, 5))
+    assert totals() == (13, 20)
+    snapshot.update(en0=counters(1, 7), tun0=counters(20, 30))
+    assert totals() == (14, 22)
+    snapshot.update(tun0=counters(21, 33))
+    assert totals() == (15, 25)
+    assert read.call_args == call(pernic=True, nowrap=False)
 
 
 @pytest.mark.parametrize(
@@ -110,6 +146,11 @@ def test_disk_usage_reads_the_configured_path(
     assert all(properties[name]["state_class"] == "measurement" for name in expected)
     assert all(
         prop["unit_of_measurement"] == "GiB"
+        for name, prop in properties.items()
+        if name.endswith("_disk_free")
+    )
+    assert all(
+        prop["device_class"] == "data_size"
         for name, prop in properties.items()
         if name.endswith("_disk_free")
     )
