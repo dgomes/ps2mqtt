@@ -15,6 +15,10 @@ at startup.
 
 When psutil reports a battery at startup, ps2mqtt advertises `battery_percent` through Home Assistant MQTT discovery and publishes its percentage on polls with a reading.
 
+Home Assistant marks battery, fan, and temperature sensors unavailable after
+three polling intervals without a new reading. These readings are sent without
+MQTT retention so a broker replay cannot refresh an expired reading.
+
 ## Install
 
 ps2mqtt requires Python 3.15 or later.

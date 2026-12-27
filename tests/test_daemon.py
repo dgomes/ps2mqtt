@@ -97,6 +97,8 @@ def test_publish_home_assistant_discovery(monkeypatch: pytest.MonkeyPatch) -> No
     uptime_config = components["uptime"]
     assert "unit_of_measurement" not in uptime_config
     assert "state_class" not in uptime_config
+    assert "expire_after" not in components["cpu_percent"]
+    assert "expire_after" not in uptime_config
 
 
 @pytest.mark.parametrize("phase", ["prepare", "cleanup"])
@@ -367,7 +369,7 @@ def test_main_starts_daemon_with_effective_configuration(
     runtime_config = expected_config.copy()
     if config_exists:
         runtime_config["ha_discovery_migration"] = "prepare"
-    load_properties.assert_called_once_with([str(tmp_path)])
+    load_properties.assert_called_once_with([str(tmp_path)], 15)
     (userdata,) = client.user_data_set.call_args.args
     assert userdata[:2] == (properties, runtime_config)
     assert callable(userdata[2])

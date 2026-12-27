@@ -38,11 +38,16 @@ MQTT_NOT_AVAILABLE = "offline"
 HA_DEVICE_DISCOVERY = "{}/device/{}/config"
 HA_LEGACY_DISCOVERY = "{}/sensor/{}/{}/config"
 DISCOVERY_STATE_DELAY = 1
+DEFAULT_POLL_PERIOD = 60
 
 OPTIONAL_ATTR: tuple[
-    Literal["device_class", "icon", "state_class", "unit_of_measurement"], ...
+    Literal[
+        "device_class", "expire_after", "icon", "state_class", "unit_of_measurement"
+    ],
+    ...,
 ] = (
     "device_class",
+    "expire_after",
     "icon",
     "state_class",
     "unit_of_measurement",
@@ -57,6 +62,7 @@ last: dict[str, tuple[float, float]] = {}
 
 class SensorMetadata(TypedDict, total=False):
     device_class: str
+    expire_after: int
     icon: str
     state_class: str
     unit_of_measurement: str
@@ -112,8 +118,9 @@ def rate(key: str, value: float) -> float:
 
 def _read_hardware_sensor[T](
     read_sensors: _ReadHardwareSensors[T], group: str, index: int
-) -> T:
-    return read_sensors()[group][index].current
+) -> T | None:
+    readings = read_sensors().get(group, ())
+    return readings[index].current if index < len(readings) else None
 
 
 def _network_reader() -> Callable[[], tuple[int, int] | None]:
@@ -148,9 +155,12 @@ def _network_reader() -> Callable[[], tuple[int, int] | None]:
     return read
 
 
-def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
+def load_properties(
+    storage_path_list: Iterable[str], period: int = DEFAULT_POLL_PERIOD
+) -> dict[str, Sensor]:
     """Define which properties to publish."""
     read_network = _network_reader()
+    hardware_expiry = 3 * period
 
     def network_total(index: int) -> int | None:
         network = read_network()
@@ -240,6 +250,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
                 "unit_of_measurement": "°C",
                 "device_class": "temperature",
                 "state_class": "measurement",
+                "expire_after": hardware_expiry,
                 "call": partial(
                     _read_hardware_sensor, read_temperatures, temp_sensor, 0
                 ),
@@ -252,6 +263,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
                 properties[f"fan_{fan_group}_{index + 1}"] = {
                     "unit_of_measurement": "rpm",
                     "state_class": "measurement",
+                    "expire_after": hardware_expiry,
                     "icon": "mdi:fan",
                     "call": partial(_read_hardware_sensor, read_fans, fan_group, index),
                 }
@@ -270,6 +282,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
                 "unit_of_measurement": "%",
                 "device_class": "battery",
                 "state_class": "measurement",
+                "expire_after": hardware_expiry,
                 "call": battery_percent,
             }
 
@@ -279,9 +292,9 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
 def gen_ha_config(properties: Mapping[str, SensorMetadata], base_topic: str) -> str:
     """Generate one Home Assistant discovery payload for the host."""
     hostname = platform.node()
-    components: dict[str, dict[str, str]] = {}
+    components: dict[str, dict[str, str | int]] = {}
     for sensor, metadata in properties.items():
-        component = {
+        component: dict[str, str | int] = {
             "platform": "sensor",
             "name": sensor,
             "unique_id": slugify(f"{hostname} {sensor}"),
@@ -502,7 +515,7 @@ def main() -> None:
         "--period",
         help="updates period in seconds",
         type=int,
-        default=_integer_option_default("PERIOD", 60),
+        default=_integer_option_default("PERIOD", DEFAULT_POLL_PERIOD),
     )
     parser.add_argument(
         "--mqtt-server",
@@ -596,6 +609,10 @@ def main() -> None:
             if options[key] is None:  # remove keys which are None
                 del options[key]
 
+        period = options["period"]
+        if type(period) is not int or period <= 0:
+            parser.error("--period must be a positive number of seconds")
+
         if args.config:
             with open(args.config, "w", encoding="utf8") as outfile:
                 yaml.dump(
@@ -610,7 +627,7 @@ def main() -> None:
     config = cast(DaemonConfig, options)
     if args.ha_discovery_migration:
         config["ha_discovery_migration"] = args.ha_discovery_migration
-    properties = load_properties(config["storage_paths"].split(","))
+    properties = load_properties(config["storage_paths"].split(","), config["period"])
     scheduler = sched.scheduler(time.monotonic)
     status_topic = MQTT_PS2MQTT_STATUS.format(config["mqtt_base_topic"])
 

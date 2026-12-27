@@ -177,6 +177,10 @@ def test_temperature_reads_the_named_sensor(
 
     assert {name: properties[name]["call"]() for name in sensors} == temperatures
     assert all(properties[name]["state_class"] == "measurement" for name in sensors)
+    assert all(properties[name]["expire_after"] == 180 for name in sensors)
+
+    sensors.clear()
+    assert all(properties[name]["call"]() is None for name in temperatures)
 
 
 def test_fan_speed_reads_current_rpm_for_each_fan(
@@ -199,7 +203,7 @@ def test_fan_speed_reads_current_rpm_for_each_fan(
         ),
     )
 
-    properties = daemon.load_properties([])
+    properties = daemon.load_properties([], 20)
     sensors["nct6798"][0] = SimpleNamespace(label="", current=1350)
     sensors["amdgpu"][0] = SimpleNamespace(label="GPU", current=0)
 
@@ -213,7 +217,10 @@ def test_fan_speed_reads_current_rpm_for_each_fan(
     }
     assert all(prop["unit_of_measurement"] == "rpm" for prop in fan_properties.values())
     assert all(prop["state_class"] == "measurement" for prop in fan_properties.values())
+    assert all(prop["expire_after"] == 60 for prop in fan_properties.values())
     assert properties["amdgpu"]["call"]() == 55.0
+    sensors["nct6798"].pop()
+    assert fan_properties["fan_nct6798_2"]["call"]() is None
 
 
 @pytest.mark.parametrize(
@@ -242,13 +249,14 @@ def test_battery_publishes_current_percentage_when_available(
         ]
     )
     monkeypatch.setattr(daemon, "psutil", SimpleNamespace(sensors_battery=read_battery))
-    properties = {"battery_percent": daemon.load_properties([])["battery_percent"]}
+    properties = {"battery_percent": daemon.load_properties([], 30)["battery_percent"]}
     config = json.loads(daemon.gen_ha_config(properties, "hosts/test"))["components"][
         "battery_percent"
     ]
     assert config["device_class"] == "battery"
     assert config["state_class"] == "measurement"
     assert config["unit_of_measurement"] == "%"
+    assert config["expire_after"] == 90
 
     client = Mock()
     for _ in range(3):
