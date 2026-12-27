@@ -69,22 +69,22 @@ def load_properties(storage_path_list):
             .isoformat(),
         },
         "bytes_sent": {
-            "unit_of_measurement": "MiB",
+            "unit_of_measurement": "MB",
             "icon": "mdi:upload-network",
             "call": lambda: int(psutil.net_io_counters().bytes_sent / 1000000),
         },
         "bytes_recv": {
-            "unit_of_measurement": "MiB",
+            "unit_of_measurement": "MB",
             "icon": "mdi:download-network",
             "call": lambda: int(psutil.net_io_counters().bytes_recv / 1000000),
         },
         "upload": {
-            "unit_of_measurement": "kbps",
+            "unit_of_measurement": "kB/s",
             "icon": "mdi:upload-network",
             "call": lambda: rate("upload", psutil.net_io_counters().bytes_sent / 1000),
         },
         "download": {
-            "unit_of_measurement": "kbps",
+            "unit_of_measurement": "kB/s",
             "icon": "mdi:download-network",
             "call": lambda: rate(
                 "download", psutil.net_io_counters().bytes_recv / 1000

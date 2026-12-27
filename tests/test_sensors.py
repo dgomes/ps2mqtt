@@ -47,6 +47,10 @@ def test_load_properties_reads_host_metrics(monkeypatch):
     }
     host.cpu_percent.assert_called_once_with(interval=None)
     assert rate.call_args_list == [call("upload", 2500), call("download", 7800)]
+    assert properties["bytes_sent"]["unit_of_measurement"] == "MB"
+    assert properties["bytes_recv"]["unit_of_measurement"] == "MB"
+    assert properties["upload"]["unit_of_measurement"] == "kB/s"
+    assert properties["download"]["unit_of_measurement"] == "kB/s"
 
 
 @pytest.mark.parametrize(
