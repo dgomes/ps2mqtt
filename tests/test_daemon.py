@@ -1,18 +1,29 @@
 import json
 import logging
+import platform
+import sched
+import sys
+from pathlib import Path
 from unittest.mock import Mock, call
 
+import paho.mqtt.client as mqtt
 import pytest
 import yaml
+from paho.mqtt.client import ConnectFlags
+from paho.mqtt.enums import CallbackAPIVersion
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 
 from ps2mqtt import __version__, daemon
 
 
-def test_home_assistant_config_includes_topics_device_and_sensor_metadata(monkeypatch):
-    monkeypatch.setattr(daemon.platform, "node", lambda: "Test Host")
-    monkeypatch.setattr(daemon.platform, "platform", lambda: "Test Platform")
-    monkeypatch.setattr(daemon.platform, "system", lambda: "Test OS")
-    properties = {
+def test_home_assistant_config_includes_topics_device_and_sensor_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(platform, "node", lambda: "Test Host")
+    monkeypatch.setattr(platform, "platform", lambda: "Test Platform")
+    monkeypatch.setattr(platform, "system", lambda: "Test OS")
+    properties: dict[str, daemon.Sensor] = {
         "coretemp": {
             "call": lambda: 42,
             "device_class": "temperature",
@@ -44,11 +55,18 @@ def test_home_assistant_config_includes_topics_device_and_sensor_metadata(monkey
     }
 
 
-def test_publish_home_assistant_discovery(monkeypatch):
-    monkeypatch.setattr(daemon.platform, "node", lambda: "Test Host")
+def test_publish_home_assistant_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(platform, "node", lambda: "Test Host")
     client = Mock()
-    properties = {"cpu_percent": {"unit_of_measurement": "%"}, "uptime": {}}
-    config = {"mqtt_base_topic": "hosts/test", "ha_discover_prefix": "discovery"}
+    properties: dict[str, daemon.SensorMetadata] = {
+        "cpu_percent": {"unit_of_measurement": "%"},
+        "uptime": {},
+    }
+    config: daemon.DiscoveryConfig = {
+        "mqtt_base_topic": "hosts/test",
+        "ha_discover_prefix": "discovery",
+        "ha_status_topic": "homeassistant/status",
+    }
 
     daemon.publish_ha_discovery(client, properties, config)
 
@@ -61,24 +79,63 @@ def test_publish_home_assistant_discovery(monkeypatch):
     assert "unit_of_measurement" not in json.loads(uptime.args[1])
 
 
-def test_mqtt_callbacks_publish_discovery(monkeypatch):
+def test_mqtt_callbacks_publish_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     client = Mock()
-    properties = {}
-    config = {"ha_status_topic": "custom-ha/status"}
+    properties: dict[str, daemon.Sensor] = {}
+    config: daemon.DiscoveryConfig = {
+        "mqtt_base_topic": "hosts/test",
+        "ha_discover_prefix": "discovery",
+        "ha_status_topic": "custom-ha/status",
+    }
     discovery = Mock()
     monkeypatch.setattr(daemon, "publish_ha_discovery", discovery)
 
-    daemon.on_connect(client, (properties, config), {}, 0)
+    daemon.on_connect(
+        client,
+        (properties, config),
+        ConnectFlags(session_present=False),
+        ReasonCode(PacketTypes.CONNACK),
+        None,
+    )
     daemon.on_message(client, (properties, config), Mock())
 
     client.subscribe.assert_called_once_with("custom-ha/status")
     assert discovery.call_args_list == [call(client, properties, config)] * 2
 
 
-def test_status_publishes_remaining_sensors_and_reschedules_after_error(caplog):
+def test_mqtt_connect_callback_handles_broker_refusal(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = Mock()
+    discovery = Mock()
+    monkeypatch.setattr(daemon, "publish_ha_discovery", discovery)
+
+    daemon.on_connect(
+        client,
+        (
+            {},
+            {
+                "mqtt_base_topic": "hosts/test",
+                "ha_discover_prefix": "discovery",
+                "ha_status_topic": "custom-ha/status",
+            },
+        ),
+        ConnectFlags(session_present=False),
+        ReasonCode(PacketTypes.CONNACK, "Not authorized"),
+        None,
+    )
+
+    client.subscribe.assert_not_called()
+    discovery.assert_not_called()
+    assert "MQTT connection refused: Not authorized" in caplog.messages
+
+
+def test_status_publishes_remaining_sensors_and_reschedules_after_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     client = Mock()
     scheduler = Mock()
-    properties = {
+    properties: dict[str, daemon.Sensor] = {
         "cpu_percent": {"call": lambda: 21.5},
         "disk_usage": {"call": Mock(side_effect=OSError("disk unavailable"))},
         "virtual_memory": {"call": lambda: 43.0},
@@ -95,11 +152,12 @@ def test_status_publishes_remaining_sensors_and_reschedules_after_error(caplog):
     scheduler.enter.assert_called_once_with(
         30, 1, daemon.status, (client, properties, scheduler, 30, "hosts/test")
     )
-    assert "disk unavailable" in caplog.messages
+    assert "Error publishing sensor disk_usage" in caplog.messages
+    assert "disk unavailable" in caplog.text
 
 
 @pytest.fixture
-def clean_config_env(monkeypatch):
+def clean_config_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
         "PERIOD",
         "MQTT_SERVER",
@@ -119,8 +177,8 @@ def clean_config_env(monkeypatch):
     "config_exists", [False, True], ids=["new-yaml", "existing-yaml"]
 )
 def test_main_starts_daemon_with_effective_configuration(
-    monkeypatch, tmp_path, config_exists
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_exists: bool
+) -> None:
     config_path = tmp_path / "ps2mqtt.yaml"
     if config_exists:
         config_path.write_text(
@@ -129,9 +187,9 @@ def test_main_starts_daemon_with_effective_configuration(
         )
     monkeypatch.setenv("MQTT_SERVER", "broker.example")
     monkeypatch.setenv("STORAGE_PATHS", str(tmp_path))
-    monkeypatch.setattr(daemon.platform, "node", lambda: "Test Host")
+    monkeypatch.setattr(platform, "node", lambda: "Test Host")
     monkeypatch.setattr(
-        daemon.sys,
+        sys,
         "argv",
         [
             "ps2mqtt",
@@ -148,8 +206,8 @@ def test_main_starts_daemon_with_effective_configuration(
     mqtt_factory = Mock()
     scheduler_factory = Mock()
     monkeypatch.setattr(daemon, "load_properties", load_properties)
-    monkeypatch.setattr(daemon.mqtt, "Client", mqtt_factory)
-    monkeypatch.setattr(daemon.sched, "scheduler", scheduler_factory)
+    monkeypatch.setattr(mqtt, "Client", mqtt_factory)
+    monkeypatch.setattr(sched, "scheduler", scheduler_factory)
 
     daemon.main()
 
@@ -167,7 +225,9 @@ def test_main_starts_daemon_with_effective_configuration(
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == expected_config
     load_properties.assert_called_once_with([str(tmp_path)])
     mqtt_factory.assert_called_once_with(
-        client_id="ps2mqtt-test-host", userdata=(properties, expected_config)
+        callback_api_version=CallbackAPIVersion.VERSION2,
+        client_id="ps2mqtt-test-host",
+        userdata=(properties, expected_config),
     )
     client = mqtt_factory.return_value
     client.will_set.assert_called_once_with("hosts/test/status", "offline", retain=True)
@@ -193,13 +253,13 @@ def test_main_starts_daemon_with_effective_configuration(
 
 
 @pytest.mark.usefixtures("clean_config_env")
-def test_main_rejects_an_invalid_storage_path(monkeypatch, tmp_path, caplog):
+def test_main_rejects_an_invalid_storage_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     missing = tmp_path / "missing"
-    monkeypatch.setattr(
-        daemon.sys, "argv", ["ps2mqtt", "--storage-paths", str(missing)]
-    )
+    monkeypatch.setattr(sys, "argv", ["ps2mqtt", "--storage-paths", str(missing)])
     mqtt_factory = Mock()
-    monkeypatch.setattr(daemon.mqtt, "Client", mqtt_factory)
+    monkeypatch.setattr(mqtt, "Client", mqtt_factory)
 
     with pytest.raises(SystemExit):
         daemon.main()
@@ -211,18 +271,21 @@ def test_main_rejects_an_invalid_storage_path(monkeypatch, tmp_path, caplog):
 
 
 @pytest.mark.usefixtures("clean_config_env")
-def test_main_logs_connection_failure_without_starting_scheduler(monkeypatch, caplog):
-    monkeypatch.setattr(daemon.sys, "argv", ["ps2mqtt"])
+def test_main_logs_connection_failure_without_starting_scheduler(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["ps2mqtt"])
     monkeypatch.setattr(daemon, "load_properties", Mock(return_value={}))
     client = Mock()
     client.connect.side_effect = ConnectionRefusedError("broker unavailable")
-    monkeypatch.setattr(daemon.mqtt, "Client", Mock(return_value=client))
+    monkeypatch.setattr(mqtt, "Client", Mock(return_value=client))
     scheduler_factory = Mock()
-    monkeypatch.setattr(daemon.sched, "scheduler", scheduler_factory)
+    monkeypatch.setattr(sched, "scheduler", scheduler_factory)
 
     daemon.main()
 
     client.connect.assert_called_once_with("localhost", 1883, 60)
     client.loop_start.assert_not_called()
     scheduler_factory.assert_not_called()
-    assert "While connecting to localhost:1883 broker unavailable" in caplog.messages
+    assert "While connecting to localhost:1883" in caplog.messages
+    assert "broker unavailable" in caplog.text

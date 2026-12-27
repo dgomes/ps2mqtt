@@ -5,7 +5,13 @@ Python daemon that gets information from [psutil](https://github.com/giampaolo/p
 
 When psutil exposes fan speeds, ps2mqtt publishes each fan's speed in RPM and advertises it through Home Assistant MQTT discovery.
 
+For each configured storage path, ps2mqtt publishes used space as a percentage (`<path>_disk_usage`) and free space in GiB (`<path>_disk_free`). The root path `/` uses `root` in both topics.
+
+When psutil reports a battery at startup, ps2mqtt advertises `battery_percent` through Home Assistant MQTT discovery and publishes its percentage on polls with a reading.
+
 ## Install
+
+ps2mqtt requires Python 3.15 or later.
 
 You can install ps2mqtt from pypi:
 ```bash
@@ -41,6 +47,7 @@ ps2mqtt has several command line options you should use when customizing ps2mqtt
   --mqtt-base-topic MQTT_BASE_TOPIC           MQTT base topic
   --ha-discover-prefix HA_DISCOVER_PREFIX     HA discover mqtt prefix
   --ha-status-topic HA_STATUS_TOPIC           HA status mqtt topic
+  --storage-paths STORAGE_PATHS               Path(s) for storage usage monitoring (comma separated values)
   ```
   
 You can also store all the options in a file, just run all your options plus the `--config /etc/ps2mqtt.yaml` to store all your parameters in a config file. Next time you run, just use `--config /etc/ps2mqtt.yaml`.
@@ -53,3 +60,17 @@ Run the test suite from the repository root in a Python virtual environment. The
 python -m pip install -r requirements-test.txt
 python -m pytest
 ```
+
+## Releases
+
+Update `__version__` in `ps2mqtt/__init__.py` before tagging a release. To build
+and check the source distribution and wheel locally, run the following in a
+virtual environment from a clean checkout.
+
+```bash
+python -m pip install build twine
+python -m build
+python -m twine check --strict dist/*
+```
+
+Publishing the GitHub release builds both distributions and uploads them to PyPI.

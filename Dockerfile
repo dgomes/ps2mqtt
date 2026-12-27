@@ -1,4 +1,4 @@
-FROM python:3-buster
+FROM python:3.15-trixie
 
 LABEL maintainer="sthopeless <hopelessautomations@gmail.com>"
 

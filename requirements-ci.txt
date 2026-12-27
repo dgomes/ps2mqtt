@@ -1,0 +1,5 @@
+-r requirements-test.txt
+mypy==2.4.1
+ruff==0.17.6
+types-psutil==7.2.2.20261122
+types-PyYAML==6.0.12.20261122
