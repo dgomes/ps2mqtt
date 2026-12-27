@@ -42,3 +42,12 @@ ps2mqtt has several command line options you should use when customizing ps2mqtt
   ```
   
 You can also store all the options in a file, just run all your options plus the `--config /etc/ps2mqtt.yaml` to store all your parameters in a config file. Next time you run, just use `--config /etc/ps2mqtt.yaml`.
+
+## Tests
+
+Run the test suite from the repository root in a Python virtual environment. The tests do not require an MQTT broker or Home Assistant.
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m pytest
+```
