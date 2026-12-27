@@ -6,18 +6,21 @@ import logging
 import os
 import platform
 import sched
+import signal
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, getcontext
 from functools import partial
+from select import select
+from types import FrameType
 from typing import Any, Literal, NotRequired, Protocol, TypedDict, cast
 
 import paho.mqtt.client as mqtt
 import psutil
 import yaml
-from paho.mqtt.enums import CallbackAPIVersion
+from paho.mqtt.enums import CallbackAPIVersion, MQTTErrorCode
 from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 from slugify import slugify
@@ -33,6 +36,7 @@ MQTT_STATE_TOPIC = "{}/{}"
 MQTT_AVAILABLE = "online"
 MQTT_NOT_AVAILABLE = "offline"
 HA_DISCOVERY_PREFIX = "{}/sensor/ps2mqtt_{}/{}/config"
+DISCOVERY_STATE_DELAY = 1
 
 OPTIONAL_ATTR: tuple[
     Literal["device_class", "icon", "state_class", "unit_of_measurement"], ...
@@ -89,7 +93,7 @@ class DaemonConfig(DiscoveryConfig):
     storage_paths: str
 
 
-type MqttUserData = tuple[Mapping[str, Sensor], DiscoveryConfig]
+type MqttUserData = tuple[Mapping[str, Sensor], DiscoveryConfig, Callable[[], None]]
 
 
 def rate(key: str, value: float) -> float:
@@ -249,29 +253,80 @@ def gen_ha_config(
     return json.dumps(json_config)
 
 
-def status(
-    mqttc: mqtt.Client,
-    properties: Mapping[str, Sensor],
-    status_scheduler: sched.scheduler,
-    period: int,
-    base_topic: str,
+def publish_readings(
+    client: mqtt.Client, properties: Mapping[str, Sensor], base_topic: str
 ) -> None:
-    """Publish status and schedule the next."""
+    """Read each sensor and publish its current value."""
     for sensor, prop in properties.items():
         try:
             reading = prop["call"]()
             if reading is not None:
-                mqttc.publish(MQTT_STATE_TOPIC.format(base_topic, sensor), reading)
+                client.publish(MQTT_STATE_TOPIC.format(base_topic, sensor), reading)
         except Exception:
             logger.exception("Error publishing sensor %s", sensor)
-    status_scheduler.enter(
-        period, 1, status, (mqttc, properties, status_scheduler, period, base_topic)
-    )
 
-    mqttc.publish(
-        MQTT_PS2MQTT_STATUS.format(base_topic),
-        MQTT_AVAILABLE,
+
+def schedule_polls(
+    client: mqtt.Client,
+    properties: Mapping[str, Sensor],
+    config: DaemonConfig,
+    scheduler: sched.scheduler,
+) -> Callable[[], None]:
+    """Return a callback that brings the next scheduled poll forward."""
+    pending: sched.Event | None = None
+
+    def poll() -> None:
+        nonlocal pending
+        if client.is_connected():
+            publish_readings(client, properties, config["mqtt_base_topic"])
+        pending = scheduler.enter(config["period"], 1, poll)
+
+    def refresh() -> None:
+        nonlocal pending
+        if pending is not None:
+            scheduler.cancel(pending)
+        pending = scheduler.enter(DISCOVERY_STATE_DELAY, 1, poll)
+
+    return refresh
+
+
+def process_mqtt(client: mqtt.Client, timeout: float) -> MQTTErrorCode:
+    """Wait for MQTT traffic or the next scheduler deadline on the main thread."""
+    sock = client.socket()
+    if sock is None:
+        return mqtt.MQTT_ERR_NO_CONN
+    readable, writable, _ = select(
+        [sock], [sock] if client.want_write() else [], [], timeout
     )
+    if readable:
+        result = client.loop_read()
+        if result != mqtt.MQTT_ERR_SUCCESS:
+            return result
+    if writable:
+        result = client.loop_write()
+        if result != mqtt.MQTT_ERR_SUCCESS:
+            return result
+    return client.loop_misc()
+
+
+def run_mqtt(client: mqtt.Client, scheduler: sched.scheduler) -> None:
+    """Run scheduled polls and service the broker connection in the same loop."""
+    reconnect_delay = 1
+    while True:
+        next_poll = scheduler.run(blocking=False)
+        timeout = min(next_poll, 1) if next_poll is not None else 1
+        result = process_mqtt(client, timeout)
+        if result == mqtt.MQTT_ERR_SUCCESS:
+            if client.is_connected():
+                reconnect_delay = 1
+            continue
+
+        time.sleep(reconnect_delay)
+        reconnect_delay = min(reconnect_delay * 2, 120)
+        try:
+            client.reconnect()
+        except OSError as exc:
+            logger.warning("MQTT reconnect failed: %s", exc)
 
 
 def publish_ha_discovery(
@@ -281,11 +336,6 @@ def publish_ha_discovery(
 ) -> None:
     """Publish HA discovery information."""
 
-    client.publish(
-        MQTT_PS2MQTT_STATUS.format(config["mqtt_base_topic"]),
-        MQTT_AVAILABLE,
-        retain=False,
-    )
     for p in properties:
         logger.debug("HA Discovery configuration for %s", p)
         client.publish(
@@ -298,10 +348,13 @@ def publish_ha_discovery(
 
 
 def on_message(
-    client: mqtt.Client, userdata: MqttUserData, _message: mqtt.MQTTMessage
+    client: mqtt.Client, userdata: MqttUserData, message: mqtt.MQTTMessage
 ) -> None:
-    """MQTT Message callback."""
-    publish_ha_discovery(client, *userdata)
+    """Refresh discovery and readings when Home Assistant comes online."""
+    properties, config, refresh = userdata
+    if message.topic == config["ha_status_topic"] and message.payload == b"online":
+        publish_ha_discovery(client, properties, config)
+        refresh()
 
 
 def on_connect(
@@ -317,9 +370,40 @@ def on_connect(
         logger.error("MQTT connection refused: %s", reason_code)
         return
 
-    properties, config = userdata
+    properties, config, refresh = userdata
     client.subscribe(config["ha_status_topic"])
+    client.publish(
+        MQTT_PS2MQTT_STATUS.format(config["mqtt_base_topic"]),
+        MQTT_AVAILABLE,
+        qos=1,
+        retain=True,
+    )
     publish_ha_discovery(client, properties, config)
+    refresh()
+
+
+def disconnect(client: mqtt.Client, status_topic: str) -> None:
+    """Acknowledge the retained offline state before suppressing the MQTT Will."""
+    if not client.is_connected():
+        return
+    offline = client.publish(status_topic, MQTT_NOT_AVAILABLE, qos=1, retain=True)
+    if offline.rc == mqtt.MQTT_ERR_SUCCESS:
+        deadline = time.monotonic() + 5
+        while not offline.is_published():
+            remaining = deadline - time.monotonic()
+            if (
+                remaining <= 0
+                or process_mqtt(client, remaining) != mqtt.MQTT_ERR_SUCCESS
+            ):
+                break
+        if offline.is_published():
+            client.disconnect()
+            return
+    logger.warning("Broker did not acknowledge the offline status")
+
+
+def _handle_sigterm(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
 
 
 def _integer_option_default(name: str, fallback: int) -> str | int:
@@ -439,16 +523,20 @@ def main() -> None:
 
     config = cast(DaemonConfig, options)
     properties = load_properties(config["storage_paths"].split(","))
+    scheduler = sched.scheduler(time.monotonic)
+    status_topic = MQTT_PS2MQTT_STATUS.format(config["mqtt_base_topic"])
 
     logger.debug("Connecting to %s:%s", config["mqtt_server"], config["mqtt_port"])
     mqttc = mqtt.Client(
         callback_api_version=CallbackAPIVersion.VERSION2,
         client_id=slugify(f"ps2mqtt {platform.node()}"),
-        userdata=(properties, config),
     )
+    refresh = schedule_polls(mqttc, properties, config, scheduler)
+    mqttc.user_data_set((properties, config, refresh))
     mqttc.will_set(
-        MQTT_PS2MQTT_STATUS.format(config["mqtt_base_topic"]),
+        status_topic,
         MQTT_NOT_AVAILABLE,
+        qos=1,
         retain=True,
     )
     mqttc.on_message = on_message
@@ -457,27 +545,24 @@ def main() -> None:
     if "mqtt_username" in config and "mqtt_password" in config:
         mqttc.username_pw_set(config["mqtt_username"], config["mqtt_password"])
 
+    old_sigterm_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         mqttc.connect(config["mqtt_server"], config["mqtt_port"], 60)
-        mqttc.loop_start()
+        try:
+            run_mqtt(mqttc, scheduler)
+        finally:
+            disconnect(mqttc, status_topic)
 
-        status_scheduler = sched.scheduler(time.time, time.sleep)
-        status(
-            mqttc,
-            properties,
-            status_scheduler,
-            config["period"],
-            config["mqtt_base_topic"],
-        )
-
-        status_scheduler.run()  # block indefinitely
-
+    except KeyboardInterrupt:
+        pass
     except Exception:
         logger.exception(
             "While connecting to %s:%s",
             config["mqtt_server"],
             config["mqtt_port"],
         )
+    finally:
+        signal.signal(signal.SIGTERM, old_sigterm_handler)
 
 
 if __name__ == "__main__":

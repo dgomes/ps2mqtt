@@ -210,14 +210,10 @@ def test_battery_publishes_current_percentage_when_available(
     assert config["unit_of_measurement"] == "%"
 
     client = Mock()
-    scheduler = Mock()
     for _ in range(3):
-        daemon.status(client, properties, scheduler, 30, "hosts/test")
+        daemon.publish_readings(client, properties, "hosts/test")
 
     assert client.publish.call_args_list == [
         call("hosts/test/battery_percent", 81.5),
-        call("hosts/test/status", "online"),
-        call("hosts/test/status", "online"),
         call("hosts/test/battery_percent", 0.0),
-        call("hosts/test/status", "online"),
     ]

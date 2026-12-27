@@ -2,7 +2,9 @@ import json
 import logging
 import platform
 import sched
+import signal
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -71,8 +73,7 @@ def test_publish_home_assistant_discovery(monkeypatch: pytest.MonkeyPatch) -> No
 
     daemon.publish_ha_discovery(client, properties, config)
 
-    availability, cpu, uptime = client.publish.call_args_list
-    assert availability == call("hosts/test/status", "online", retain=False)
+    cpu, uptime = client.publish.call_args_list
     assert cpu.args[0] == "discovery/sensor/ps2mqtt_test-host/cpu_percent/config"
     assert uptime.args[0] == "discovery/sensor/ps2mqtt_test-host/uptime/config"
     assert cpu.kwargs == uptime.kwargs == {"retain": True}
@@ -92,18 +93,30 @@ def test_mqtt_callbacks_publish_discovery(monkeypatch: pytest.MonkeyPatch) -> No
     }
     discovery = Mock()
     monkeypatch.setattr(daemon, "publish_ha_discovery", discovery)
+    refresh = Mock()
+    userdata = (properties, config, refresh)
 
     daemon.on_connect(
         client,
-        (properties, config),
+        userdata,
         ConnectFlags(session_present=False),
         ReasonCode(PacketTypes.CONNACK),
         None,
     )
-    daemon.on_message(client, (properties, config), Mock())
+    daemon.on_message(
+        client, userdata, Mock(topic="custom-ha/status", payload=b"offline")
+    )
+    daemon.on_message(client, userdata, Mock(topic="other/status", payload=b"online"))
+    daemon.on_message(
+        client, userdata, Mock(topic="custom-ha/status", payload=b"online")
+    )
 
     client.subscribe.assert_called_once_with("custom-ha/status")
+    client.publish.assert_called_once_with(
+        "hosts/test/status", "online", qos=1, retain=True
+    )
     assert discovery.call_args_list == [call(client, properties, config)] * 2
+    assert refresh.call_count == 2
 
 
 def test_mqtt_connect_callback_handles_broker_refusal(
@@ -122,6 +135,7 @@ def test_mqtt_connect_callback_handles_broker_refusal(
                 "ha_discover_prefix": "discovery",
                 "ha_status_topic": "custom-ha/status",
             },
+            Mock(),
         ),
         ConnectFlags(session_present=False),
         ReasonCode(PacketTypes.CONNACK, "Not authorized"),
@@ -133,11 +147,10 @@ def test_mqtt_connect_callback_handles_broker_refusal(
     assert "MQTT connection refused: Not authorized" in caplog.messages
 
 
-def test_status_publishes_remaining_sensors_and_reschedules_after_error(
+def test_publish_readings_continues_after_sensor_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     client = Mock()
-    scheduler = Mock()
     properties: dict[str, daemon.Sensor] = {
         "cpu_percent": {"call": lambda: 21.5},
         "disk_usage": {"call": Mock(side_effect=OSError("disk unavailable"))},
@@ -145,18 +158,74 @@ def test_status_publishes_remaining_sensors_and_reschedules_after_error(
     }
 
     with caplog.at_level(logging.ERROR, logger=daemon.__name__):
-        daemon.status(client, properties, scheduler, 30, "hosts/test")
+        daemon.publish_readings(client, properties, "hosts/test")
 
     assert client.publish.call_args_list == [
         call("hosts/test/cpu_percent", 21.5),
         call("hosts/test/virtual_memory", 43.0),
-        call("hosts/test/status", "online"),
     ]
-    scheduler.enter.assert_called_once_with(
-        30, 1, daemon.status, (client, properties, scheduler, 30, "hosts/test")
-    )
     assert "Error publishing sensor disk_usage" in caplog.messages
     assert "disk unavailable" in caplog.text
+
+
+def test_scheduler_refreshes_before_the_next_regular_poll() -> None:
+    client = Mock()
+    now = 0.0
+    scheduler = sched.scheduler(lambda: now, Mock())
+    properties: dict[str, daemon.Sensor] = {"cpu_percent": {"call": lambda: 21.5}}
+    config: daemon.DaemonConfig = {
+        "mqtt_server": "localhost",
+        "mqtt_port": 1883,
+        "mqtt_base_topic": "hosts/test",
+        "ha_discover_prefix": "homeassistant",
+        "ha_status_topic": "homeassistant/status",
+        "period": 60,
+        "storage_paths": "/",
+    }
+
+    refresh = daemon.schedule_polls(client, properties, config, scheduler)
+    assert scheduler.empty()
+    refresh()
+    now = 1.0
+    assert scheduler.run(blocking=False) == 60
+    client.publish.assert_called_once_with("hosts/test/cpu_percent", 21.5)
+
+    now = 5.0
+    refresh()
+    refresh()
+    assert len(scheduler.queue) == 1
+    assert scheduler.run(blocking=False) == 1
+    now = 6.0
+    assert scheduler.run(blocking=False) == 60
+    assert client.publish.call_args_list == [call("hosts/test/cpu_percent", 21.5)] * 2
+
+
+def test_run_mqtt_reconnects_with_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    client.reconnect.side_effect = [
+        OSError("broker unavailable"),
+        mqtt.MQTT_ERR_SUCCESS,
+    ]
+    scheduler = Mock()
+    scheduler.run.return_value = 0.25
+    process_mqtt = Mock(
+        side_effect=[
+            mqtt.MQTT_ERR_CONN_LOST,
+            mqtt.MQTT_ERR_NO_CONN,
+            mqtt.MQTT_ERR_SUCCESS,
+            KeyboardInterrupt,
+        ]
+    )
+    delay = Mock()
+    monkeypatch.setattr(daemon, "process_mqtt", process_mqtt)
+    monkeypatch.setattr(time, "sleep", delay)
+
+    with pytest.raises(KeyboardInterrupt):
+        daemon.run_mqtt(client, scheduler)
+
+    assert process_mqtt.call_args_list == [call(client, 0.25)] * 4
+    assert delay.call_args_list == [call(1), call(2)]
+    assert client.reconnect.call_count == 2
 
 
 @pytest.fixture
@@ -207,12 +276,20 @@ def test_main_starts_daemon_with_effective_configuration(
     properties = {"cpu_percent": {"call": lambda: 21.5}}
     load_properties = Mock(return_value=properties)
     mqtt_factory = Mock()
-    scheduler_factory = Mock()
+    run_mqtt = Mock(side_effect=KeyboardInterrupt)
+    process_mqtt = Mock(return_value=mqtt.MQTT_ERR_SUCCESS)
     monkeypatch.setattr(daemon, "load_properties", load_properties)
     monkeypatch.setattr(mqtt, "Client", mqtt_factory)
-    monkeypatch.setattr(sched, "scheduler", scheduler_factory)
+    monkeypatch.setattr(daemon, "run_mqtt", run_mqtt)
+    monkeypatch.setattr(daemon, "process_mqtt", process_mqtt)
+    client = mqtt_factory.return_value
+    offline = client.publish.return_value
+    offline.rc = mqtt.MQTT_ERR_SUCCESS
+    offline.is_published.side_effect = [False, True, True]
 
+    sigterm_handler = signal.getsignal(signal.SIGTERM)
     daemon.main()
+    assert signal.getsignal(signal.SIGTERM) == sigterm_handler
 
     expected_config = {
         "mqtt_server": "broker.example",
@@ -227,13 +304,16 @@ def test_main_starts_daemon_with_effective_configuration(
         expected_config.update(mqtt_username="sensor", mqtt_password="secret")
     assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == expected_config
     load_properties.assert_called_once_with([str(tmp_path)])
+    (userdata,) = client.user_data_set.call_args.args
+    assert userdata[:2] == (properties, expected_config)
+    assert callable(userdata[2])
     mqtt_factory.assert_called_once_with(
         callback_api_version=CallbackAPIVersion.VERSION2,
         client_id="ps2mqtt-test-host",
-        userdata=(properties, expected_config),
     )
-    client = mqtt_factory.return_value
-    client.will_set.assert_called_once_with("hosts/test/status", "offline", retain=True)
+    client.will_set.assert_called_once_with(
+        "hosts/test/status", "offline", qos=1, retain=True
+    )
     assert client.on_connect is daemon.on_connect
     assert client.on_message is daemon.on_message
     if config_exists:
@@ -243,16 +323,16 @@ def test_main_starts_daemon_with_effective_configuration(
     client.connect.assert_called_once_with(
         "broker.example", expected_config["mqtt_port"], 60
     )
-    client.loop_start.assert_called_once_with()
-    assert client.publish.call_args_list == [
-        call("hosts/test/cpu_percent", 21.5),
-        call("hosts/test/status", "online"),
-    ]
-    scheduler = scheduler_factory.return_value
-    scheduler.enter.assert_called_once_with(
-        15, 1, daemon.status, (client, properties, scheduler, 15, "hosts/test")
+    client.loop_start.assert_not_called()
+    (mqtt_client, scheduler) = run_mqtt.call_args.args
+    assert mqtt_client is client
+    assert isinstance(scheduler, sched.scheduler)
+    client.publish.assert_called_once_with(
+        "hosts/test/status", "offline", qos=1, retain=True
     )
-    scheduler.run.assert_called_once_with()
+    process_mqtt.assert_called_once()
+    client.disconnect.assert_called_once_with()
+    client.loop_stop.assert_not_called()
 
 
 @pytest.mark.usefixtures("clean_config_env")
@@ -274,7 +354,7 @@ def test_main_rejects_an_invalid_storage_path(
 
 
 @pytest.mark.usefixtures("clean_config_env")
-def test_main_logs_connection_failure_without_starting_scheduler(
+def test_main_logs_connection_failure_without_polling(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(sys, "argv", ["ps2mqtt"])
@@ -282,13 +362,13 @@ def test_main_logs_connection_failure_without_starting_scheduler(
     client = Mock()
     client.connect.side_effect = ConnectionRefusedError("broker unavailable")
     monkeypatch.setattr(mqtt, "Client", Mock(return_value=client))
-    scheduler_factory = Mock()
-    monkeypatch.setattr(sched, "scheduler", scheduler_factory)
+    run_mqtt = Mock()
+    monkeypatch.setattr(daemon, "run_mqtt", run_mqtt)
 
     daemon.main()
 
     client.connect.assert_called_once_with("localhost", 1883, 60)
     client.loop_start.assert_not_called()
-    scheduler_factory.assert_not_called()
+    run_mqtt.assert_not_called()
     assert "While connecting to localhost:1883" in caplog.messages
     assert "broker unavailable" in caplog.text
