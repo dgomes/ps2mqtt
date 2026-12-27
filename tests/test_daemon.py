@@ -28,6 +28,7 @@ def test_home_assistant_config_includes_topics_device_and_sensor_metadata(
             "call": lambda: 42,
             "device_class": "temperature",
             "icon": "mdi:thermometer",
+            "state_class": "measurement",
             "unit_of_measurement": "°C",
         }
     }
@@ -37,7 +38,6 @@ def test_home_assistant_config_includes_topics_device_and_sensor_metadata(
     assert config == {
         "name": "coretemp",
         "unique_id": "test-host-coretemp",
-        "default_entity_id": "test-host-coretemp",
         "state_topic": "hosts/test/coretemp",
         "availability_topic": "hosts/test/status",
         "payload_available": "online",
@@ -51,6 +51,7 @@ def test_home_assistant_config_includes_topics_device_and_sensor_metadata(
         },
         "device_class": "temperature",
         "icon": "mdi:thermometer",
+        "state_class": "measurement",
         "unit_of_measurement": "°C",
     }
 
@@ -76,7 +77,9 @@ def test_publish_home_assistant_discovery(monkeypatch: pytest.MonkeyPatch) -> No
     assert uptime.args[0] == "discovery/sensor/ps2mqtt_test-host/uptime/config"
     assert cpu.kwargs == uptime.kwargs == {"retain": True}
     assert json.loads(cpu.args[1])["unit_of_measurement"] == "%"
-    assert "unit_of_measurement" not in json.loads(uptime.args[1])
+    uptime_config = json.loads(uptime.args[1])
+    assert "unit_of_measurement" not in uptime_config
+    assert "state_class" not in uptime_config
 
 
 def test_mqtt_callbacks_publish_discovery(monkeypatch: pytest.MonkeyPatch) -> None:

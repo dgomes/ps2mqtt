@@ -34,9 +34,12 @@ MQTT_AVAILABLE = "online"
 MQTT_NOT_AVAILABLE = "offline"
 HA_DISCOVERY_PREFIX = "{}/sensor/ps2mqtt_{}/{}/config"
 
-OPTIONAL_ATTR: tuple[Literal["device_class", "icon", "unit_of_measurement"], ...] = (
+OPTIONAL_ATTR: tuple[
+    Literal["device_class", "icon", "state_class", "unit_of_measurement"], ...
+] = (
     "device_class",
     "icon",
+    "state_class",
     "unit_of_measurement",
 )
 
@@ -50,6 +53,7 @@ last: dict[str, tuple[float, float]] = {}
 class SensorMetadata(TypedDict, total=False):
     device_class: str
     icon: str
+    state_class: str
     unit_of_measurement: str
 
 
@@ -111,11 +115,13 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
     properties: dict[str, Sensor] = {
         "cpu_percent": {
             "unit_of_measurement": "%",
+            "state_class": "measurement",
             "icon": "mdi:chip",
             "call": lambda: psutil.cpu_percent(interval=None),
         },
         "virtual_memory": {
             "unit_of_measurement": "%",
+            "state_class": "measurement",
             "icon": "mdi:memory",
             "call": lambda: psutil.virtual_memory().percent,
         },
@@ -137,11 +143,13 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
         },
         "upload": {
             "unit_of_measurement": "kB/s",
+            "state_class": "measurement",
             "icon": "mdi:upload-network",
             "call": lambda: rate("upload", psutil.net_io_counters().bytes_sent / 1000),
         },
         "download": {
             "unit_of_measurement": "kB/s",
+            "state_class": "measurement",
             "icon": "mdi:download-network",
             "call": lambda: rate(
                 "download", psutil.net_io_counters().bytes_recv / 1000
@@ -159,11 +167,13 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
         disk_name = "root" if path == "/" else slugify(path)
         properties[f"{disk_name}_disk_usage"] = {
             "unit_of_measurement": "%",
+            "state_class": "measurement",
             "icon": "mdi:harddisk",
             "call": partial(disk_usage, path),
         }
         properties[f"{disk_name}_disk_free"] = {
             "unit_of_measurement": "GiB",
+            "state_class": "measurement",
             "icon": "mdi:harddisk",
             "call": partial(disk_free, path),
         }
@@ -176,6 +186,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
             properties[temp_sensor] = {
                 "unit_of_measurement": "°C",
                 "device_class": "temperature",
+                "state_class": "measurement",
                 "call": partial(
                     _read_hardware_sensor, read_temperatures, temp_sensor, 0
                 ),
@@ -187,6 +198,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
             for index in range(len(fans)):
                 properties[f"fan_{fan_group}_{index + 1}"] = {
                     "unit_of_measurement": "rpm",
+                    "state_class": "measurement",
                     "icon": "mdi:fan",
                     "call": partial(_read_hardware_sensor, read_fans, fan_group, index),
                 }
@@ -204,6 +216,7 @@ def load_properties(storage_path_list: Iterable[str]) -> dict[str, Sensor]:
             properties["battery_percent"] = {
                 "unit_of_measurement": "%",
                 "device_class": "battery",
+                "state_class": "measurement",
                 "call": battery_percent,
             }
 
@@ -217,7 +230,6 @@ def gen_ha_config(
     json_config: dict[str, str | dict[str, str]] = {
         "name": sensor,
         "unique_id": slugify(f"{platform.node()} {sensor}"),
-        "default_entity_id": slugify(f"{platform.node()} {sensor}"),
         "state_topic": MQTT_STATE_TOPIC.format(base_topic, sensor),
         "availability_topic": MQTT_PS2MQTT_STATUS.format(base_topic),
         "payload_available": MQTT_AVAILABLE,

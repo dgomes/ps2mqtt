@@ -56,6 +56,16 @@ def test_load_properties_reads_host_metrics(monkeypatch: pytest.MonkeyPatch) -> 
     assert properties["bytes_recv"]["unit_of_measurement"] == "MB"
     assert properties["upload"]["unit_of_measurement"] == "kB/s"
     assert properties["download"]["unit_of_measurement"] == "kB/s"
+    assert {
+        name: prop["state_class"]
+        for name, prop in properties.items()
+        if "state_class" in prop
+    } == {
+        "cpu_percent": "measurement",
+        "virtual_memory": "measurement",
+        "upload": "measurement",
+        "download": "measurement",
+    }
 
 
 @pytest.mark.parametrize(
@@ -97,6 +107,7 @@ def test_disk_usage_reads_the_configured_path(
     }
 
     assert readings == expected
+    assert all(properties[name]["state_class"] == "measurement" for name in expected)
     assert all(
         prop["unit_of_measurement"] == "GiB"
         for name, prop in properties.items()
@@ -124,6 +135,7 @@ def test_temperature_reads_the_named_sensor(
     properties = daemon.load_properties([])
 
     assert {name: properties[name]["call"]() for name in sensors} == temperatures
+    assert all(properties[name]["state_class"] == "measurement" for name in sensors)
 
 
 def test_fan_speed_reads_current_rpm_for_each_fan(
@@ -159,6 +171,7 @@ def test_fan_speed_reads_current_rpm_for_each_fan(
         "fan_amdgpu_1": 0,
     }
     assert all(prop["unit_of_measurement"] == "rpm" for prop in fan_properties.values())
+    assert all(prop["state_class"] == "measurement" for prop in fan_properties.values())
     assert properties["amdgpu"]["call"]() == 55.0
 
 
@@ -193,6 +206,7 @@ def test_battery_publishes_current_percentage_when_available(
         daemon.gen_ha_config("battery_percent", properties, "hosts/test")
     )
     assert config["device_class"] == "battery"
+    assert config["state_class"] == "measurement"
     assert config["unit_of_measurement"] == "%"
 
     client = Mock()
